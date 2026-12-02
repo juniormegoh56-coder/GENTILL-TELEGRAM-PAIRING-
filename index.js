@@ -5,9 +5,14 @@
 // - The bot reads its Telegram token ONLY from process.env.TELEGRAM_BOT_TOKEN.
 // - When a user sends a phone number, Baileys requests a WhatsApp pairing
 //   code for that number, fresh each time.
+// - The socket stays connected for up to 3 minutes while the user enters
+//   the code in WhatsApp — the code only works if the socket is still live,
+//   because WhatsApp sends the credentials to that socket when the code is
+//   entered. Only after the link completes (or the wait times out) is the
+//   socket closed and the temporary auth state deleted.
 // - No auth state, SESSION_ID or credential is stored for the paired number:
-//   a temporary auth directory is created per request and deleted right
-//   after the code is issued, and the socket is closed.
+//   a temporary auth directory is created per request and deleted after the
+//   wait ends (linked or timed out).
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -52,9 +57,39 @@ function normalizeNumber(text) {
   return digits;
 }
 
-// Request a WhatsApp pairing code for `number` via Baileys.
-// Uses a temporary auth dir that is deleted right after the code is issued.
-async function requestPairingCode(number) {
+// Wait until the Baileys socket reports connection 'open' (the user entered
+// the pairing code in WhatsApp and the link completed), or until `timeoutMs`
+// passes. Resolves true on open, false on timeout.
+function waitForLink(sock, timeoutMs) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve(false);
+    }, timeoutMs);
+    const onUpdate = ({ connection }) => {
+      if (connection === 'open') {
+        cleanup();
+        resolve(true);
+      }
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      try { sock.ev.off('connection.update', onUpdate); } catch (_) { /* ignore */ }
+    };
+    sock.ev.on('connection.update', onUpdate);
+  });
+}
+
+// Request a WhatsApp pairing code for `number` via Baileys, then keep the
+// socket alive while the user enters the code in WhatsApp. The pairing code
+// only works if the socket stays connected: when the code is entered,
+// WhatsApp sends the credentials to that live socket and the connection
+// opens. So the socket and its temporary auth dir are kept until the link
+// completes or 180 seconds pass, then cleaned up.
+// `onCode` is called with the code as soon as it is issued, so the user can
+// enter it right away. Returns true if the number was linked, false if the
+// 180s wait timed out.
+async function requestPairingCode(number, onCode) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-pair-'));
   let sock = null;
   try {
@@ -85,7 +120,12 @@ async function requestPairingCode(number) {
     if (!code) {
       throw new Error(lastErr ? lastErr.message : 'could not get a pairing code');
     }
-    return code;
+
+    // Send the code to the user immediately, then wait for them to enter it.
+    if (onCode) await onCode(code);
+
+    // Wait for the link to complete (connection opens) or 180s, whichever first.
+    return await waitForLink(sock, 180000);
   } finally {
     try { if (sock) sock.end(); } catch (_) { /* ignore */ }
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) { /* ignore */ }
@@ -106,8 +146,14 @@ bot.on('message', async (msg) => {
 
   await bot.sendMessage(chatId, `Requesting a pairing code for ${number}…`).catch(() => {});
   try {
-    const code = await requestPairingCode(number);
-    await bot.sendMessage(chatId, `Your WhatsApp pairing code is: ${code}\n\nOpen WhatsApp on ${number}, go to Linked Devices > Link a device > Link with phone number, and enter the code within a few minutes.`).catch(() => {});
+    const linked = await requestPairingCode(number, async (code) => {
+      await bot.sendMessage(chatId, `Your WhatsApp pairing code is: ${code}\n\nOpen WhatsApp on ${number}, go to Linked Devices > Link a device > Link with phone number, and enter the code within a few minutes.`).catch(() => {});
+    });
+    if (linked) {
+      await bot.sendMessage(chatId, `✅ ${number} is now linked to GENTILL. You can use the bot on WhatsApp.`).catch(() => {});
+    } else {
+      await bot.sendMessage(chatId, `The pairing code for ${number} expired — it was not entered in time. Send the number again and I will give you a new code.`).catch(() => {});
+    }
   } catch (e) {
     await bot.sendMessage(chatId, 'Sorry, I could not get a pairing code for that number right now. Please check the number and try again in a minute.').catch(() => {});
   }

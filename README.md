@@ -10,11 +10,14 @@ number and it sends back a pairing code to enter in WhatsApp.
    e.g. `2348030559356`.
 3. The bot replies with a pairing code, e.g. `XXXX-XXXX`.
 4. On that phone, open WhatsApp, go to **Linked Devices > Link a device >
-   Link with phone number**, and enter the code within a few minutes.
+   Link with phone number**, and enter the code within 3 minutes. The bot
+   keeps the connection open for up to 3 minutes while you enter it — once
+   you do, it confirms on Telegram that the number is now linked to GENTILL.
 
-The code is requested fresh from WhatsApp each time. No session, auth file
-or credential is stored for the paired number — a temporary auth state is
-created per request and deleted right after the code is issued.
+The code is requested fresh from WhatsApp each time. Entering the code links
+GENTILL to that number. No session, auth file or credential is stored for
+the paired number — a temporary auth state is created per request and deleted
+once the wait ends (linked or timed out).
 
 ## Deploy on Render (free tier)
 
