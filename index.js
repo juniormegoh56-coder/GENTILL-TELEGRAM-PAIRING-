@@ -52,28 +52,29 @@ function describeUpdate(u) {
   return s;
 }
 
-// Wait until the Baileys socket reaches 'connecting' or 'open' (it has
-// actually connected to WhatsApp), up to `timeoutMs`. Resolves true if it
-// got there, false on timeout. Connection updates are logged by the
-// socket's persistent logger, not here.
-function waitForSocketReady(sock, timeoutMs) {
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      cleanup();
-      resolve(false);
-    }, timeoutMs);
-    const onUpdate = (u) => {
-      if (u && (u.connection === 'connecting' || u.connection === 'open')) {
-        cleanup();
-        resolve(true);
-      }
-    };
-    const cleanup = () => {
-      clearTimeout(timer);
-      try { sock.ev.off('connection.update', onUpdate); } catch (_) { /* ignore */ }
-    };
-    sock.ev.on('connection.update', onUpdate);
-  });
+// ---------- Disconnect classification ----------
+// The pairing code is tied to the auth state (the temp auth dir), NOT to
+// one socket instance. So a socket that dies mid-pairing with a
+// restartable error can simply be recreated with the same auth dir and
+// the code stays valid. Only a logout (or another terminal error) ends
+// the pairing. No number, code, token or credential is ever logged here.
+const TERMINAL_DISCONNECT_CODES = new Set([401, 403, 411, 440, 500]);
+
+function isLogoutDisconnect(u) {
+  const disc = u && u.lastDisconnect;
+  if (!disc) return false;
+  if (disc.statusCode === 401) return true;
+  const err = disc.error;
+  const msg = err && err.message ? String(err.message) : '';
+  return /logged ?out/i.test(msg);
+}
+
+function isRestartableDisconnect(u) {
+  const disc = u && u.lastDisconnect;
+  const code = disc && disc.statusCode;
+  if (typeof code === 'number' && TERMINAL_DISCONNECT_CODES.has(code)) return false;
+  if (isLogoutDisconnect(u)) return false;
+  return true;
 }
 
 // ---------- Health check (Render) ----------
@@ -98,54 +99,30 @@ function normalizeNumber(text) {
   return digits;
 }
 
-// Wait until the Baileys socket reports connection 'open' (the user entered
-// the pairing code in WhatsApp and the link completed), or until `timeoutMs`
-// passes. Resolves true on open, false on timeout. Every connection.update
-// is logged by the socket's persistent logger; the timeout and the success
-// are logged here.
-function waitForLink(sock, timeoutMs) {
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      console.log('[pair] waitForLink timed out — link not completed within the wait');
-      cleanup();
-      resolve(false);
-    }, timeoutMs);
-    const onUpdate = ({ connection }) => {
-      if (connection === 'open') {
-        console.log('[pair] waitForLink: connection opened — number linked');
-        cleanup();
-        resolve(true);
-      }
-    };
-    const cleanup = () => {
-      clearTimeout(timer);
-      try { sock.ev.off('connection.update', onUpdate); } catch (_) { /* ignore */ }
-    };
-    sock.ev.on('connection.update', onUpdate);
-  });
-}
-
-// Request a WhatsApp pairing code for `number` via Baileys, then keep the
-// socket alive while the user enters the code in WhatsApp. The pairing code
-// only works if the socket stays connected: when the code is entered,
-// WhatsApp sends the credentials to that live socket and the connection
-// opens. So the socket and its temporary auth dir are kept until the link
-// completes or 180 seconds pass, then cleaned up.
-// `onCode` is called with the code as soon as it is issued, so the user can
-// enter it right away. Returns true if the number was linked, false if the
-// 180s wait timed out.
-// Logging: every step is logged (no number, code, token or credential is
-// ever logged) so a failed pairing can be diagnosed from the Render logs.
 async function requestPairingCode(number, onCode) {
   console.log('[pair] starting pairing flow');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-pair-'));
+  let version = null;
+
+  // --- Resilient socket manager ---
+  // One holder (`sock`) for the current socket instance. Every socket
+  // created here shares the SAME temp auth dir, so the pairing code
+  // stays valid across restarts. A single dispatcher feeds every
+  // connection.update to the registered watchers, so the waits below
+  // survive a socket being recreated underneath them.
   let sock = null;
-  let onConnUpdate = null;
-  try {
-    const { version } = await fetchLatestBaileysVersion();
-    console.log('[pair] fetched latest Baileys version:', version.join('.'));
+  let active = false;       // true while the pairing flow is waiting on the socket
+  let loggedOut = false;    // true once a logout/terminal disconnect is seen
+  let recreating = false;
+  let restartCount = 0;
+  const watchers = new Set();
+
+  // (Re)create the Baileys socket with the same temp auth dir. The auth
+  // state is re-read from disk so credentials saved by creds.update are
+  // picked up.
+  async function createSocket() {
     const { state, saveCreds } = await useMultiFileAuthState(tmpDir);
-    sock = makeWASocket({
+    const s = makeWASocket({
       version,
       logger: P({ level: 'silent' }),
       printQRInTerminal: false,
@@ -153,26 +130,109 @@ async function requestPairingCode(number, onCode) {
       browser: ['Ubuntu', 'Chrome', '20.0.04'],
       agent: process.env.HTTPS_PROXY ? new HttpsProxyAgent(process.env.HTTPS_PROXY) : undefined,
     });
-    console.log('[pair] Baileys socket created, temp auth dir ready');
-    // Log every connection state change for the life of this socket.
-    onConnUpdate = (u) => {
+    sock = s;
+    s.ev.on('connection.update', (u) => {
       console.log('[pair] socket connection.update:', describeUpdate(u));
-    };
-    sock.ev.on('connection.update', onConnUpdate);
-    sock.ev.on('creds.update', saveCreds);
+      if (u.connection === 'close') void handleClose(u);
+      for (const w of [...watchers]) { try { w(u); } catch (_) { /* ignore */ } }
+    });
+    s.ev.on('creds.update', saveCreds);
+    return s;
+  }
+
+  // A socket just died. Restartable errors (e.g. "Stream Errored
+  // (restart required)") -> recreate with the same auth dir and keep
+  // waiting; the code stays valid and the 180s clock is NOT reset.
+  // Logout / terminal errors -> give up and tell the waiters.
+  async function handleClose(u) {
+    try {
+      if (!active || loggedOut) return;
+      if (isLogoutDisconnect(u) || !isRestartableDisconnect(u)) {
+        loggedOut = true;
+        console.log('[pair] socket closed: logged out or terminal error — giving up, will not recreate');
+        for (const w of [...watchers]) { try { w({ connection: 'close', loggedOut: true }); } catch (_) { /* ignore */ } }
+        return;
+      }
+      if (recreating) return;
+      recreating = true;
+      try {
+        restartCount += 1;
+        console.log(`[pair] socket closed with a restartable error (restart #${restartCount}) — recreating with the same auth dir, code stays valid`);
+        try { sock.end(); } catch (_) { /* ignore */ }
+        await sleep(2000);
+        if (!active || loggedOut) return;
+        await createSocket();
+        console.log('[pair] socket recreated — still waiting for the link');
+      } catch (e) {
+        console.log('[pair] socket recreation failed:', e && e.message ? e.message : String(e));
+      } finally {
+        recreating = false;
+      }
+    } catch (e) {
+      console.log('[pair] error handling socket close:', e && e.message ? e.message : String(e));
+    }
+  }
+
+  // Wait until the socket reaches 'connecting' or 'open', up to
+  // `timeoutMs`. Survives socket recreations. Resolves true if it got
+  // there, false on timeout or logout.
+  function waitForSocketReady(timeoutMs) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { cleanup(); resolve(false); }, timeoutMs);
+      const watcher = (u) => {
+        if (u.loggedOut) { cleanup(); resolve(false); return; }
+        if (u && (u.connection === 'connecting' || u.connection === 'open')) { cleanup(); resolve(true); }
+      };
+      const cleanup = () => { clearTimeout(timer); watchers.delete(watcher); };
+      watchers.add(watcher);
+    });
+  }
+
+  // Wait until the link completes ('open') or `timeoutMs` passes.
+  // Resolves { linked: true } on open, { linked: false } on timeout.
+  // Throws on logout/terminal disconnect. The window is absolute —
+  // socket restarts do NOT reset the clock.
+  function waitForLink(timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        console.log('[pair] waitForLink timed out — link not completed within the wait');
+        cleanup();
+        resolve({ linked: false });
+      }, timeoutMs);
+      const watcher = (u) => {
+        if (u.loggedOut) { cleanup(); reject(new Error('logged out during pairing')); return; }
+        if (u.connection === 'open') {
+          console.log('[pair] waitForLink: connection opened — number linked');
+          cleanup();
+          resolve({ linked: true });
+        }
+      };
+      const cleanup = () => { clearTimeout(timer); watchers.delete(watcher); };
+      watchers.add(watcher);
+    });
+  }
+
+  try {
+    const v = await fetchLatestBaileysVersion();
+    version = v.version;
+    console.log('[pair] fetched latest Baileys version:', version.join('.'));
+    await createSocket();
+    active = true;
+    console.log('[pair] Baileys socket created, temp auth dir ready');
 
     // Do not ask for a code until the socket has actually connected to
     // WhatsApp ('connecting' or 'open'). A code requested before the socket
     // is live is refused by WhatsApp ("Couldn't link device").
     console.log('[pair] waiting up to 20s for the socket to connect to WhatsApp');
-    const ready = await waitForSocketReady(sock, 20000);
+    const ready = await waitForSocketReady(20000);
     if (!ready) {
       console.log('[pair] socket never reached connecting/open within 20s — aborting pairing');
       throw new Error('socket did not connect to WhatsApp in time');
     }
     console.log('[pair] socket connected to WhatsApp — requesting pairing code');
 
-    // Request the code (retry a few times, 3s apart).
+    // Request the code (retry a few times, 3s apart). Uses the current
+    // socket from the holder, so a recreated socket is picked up.
     let code = null;
     let lastErr = null;
     for (let attempt = 1; attempt <= 6; attempt++) {
@@ -200,12 +260,12 @@ async function requestPairingCode(number, onCode) {
     console.log('[pair] code sent to user — waiting up to 180s for the link to complete');
 
     // Wait for the link to complete (connection opens) or 180s, whichever first.
-    const linked = await waitForLink(sock, 180000);
+    const { linked } = await waitForLink(180000);
     console.log('[pair] wait finished — linked:', linked);
     return linked;
   } finally {
+    active = false;
     console.log('[pair] cleaning up — closing socket and deleting temp auth dir');
-    try { if (sock && onConnUpdate) sock.ev.off('connection.update', onConnUpdate); } catch (_) { /* ignore */ }
     try { if (sock) sock.end(); } catch (_) { /* ignore */ }
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) { /* ignore */ }
   }
@@ -248,3 +308,5 @@ bot.on('polling_error', (err) => {
 });
 
 console.log('Telegram pairing bot started.');
+
+module.exports = { requestPairingCode, isLogoutDisconnect, isRestartableDisconnect };
