@@ -35,6 +35,47 @@ if (!TOKEN) {
 const PORT = process.env.PORT || 3000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Describe a Baileys connection.update for the logs without any sensitive
+// data: only the connection state and, on disconnect, the reason.
+function describeUpdate(u) {
+  if (!u) return 'unknown';
+  let s = String(u.connection || 'unknown');
+  try {
+    const disc = u.lastDisconnect;
+    if (disc) {
+      const err = disc.error;
+      const msg = err && err.message ? String(err.message) : (err ? String(err) : '');
+      if (msg) s += ` (disconnect: ${msg.slice(0, 200)})`;
+      else if (typeof disc.statusCode !== 'undefined') s += ` (disconnect statusCode=${disc.statusCode})`;
+    }
+  } catch (_) { /* ignore */ }
+  return s;
+}
+
+// Wait until the Baileys socket reaches 'connecting' or 'open' (it has
+// actually connected to WhatsApp), up to `timeoutMs`. Resolves true if it
+// got there, false on timeout. Connection updates are logged by the
+// socket's persistent logger, not here.
+function waitForSocketReady(sock, timeoutMs) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve(false);
+    }, timeoutMs);
+    const onUpdate = (u) => {
+      if (u && (u.connection === 'connecting' || u.connection === 'open')) {
+        cleanup();
+        resolve(true);
+      }
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      try { sock.ev.off('connection.update', onUpdate); } catch (_) { /* ignore */ }
+    };
+    sock.ev.on('connection.update', onUpdate);
+  });
+}
+
 // ---------- Health check (Render) ----------
 const app = express();
 app.get('/', (_req, res) => res.json({ ok: true }));
@@ -59,15 +100,19 @@ function normalizeNumber(text) {
 
 // Wait until the Baileys socket reports connection 'open' (the user entered
 // the pairing code in WhatsApp and the link completed), or until `timeoutMs`
-// passes. Resolves true on open, false on timeout.
+// passes. Resolves true on open, false on timeout. Every connection.update
+// is logged by the socket's persistent logger; the timeout and the success
+// are logged here.
 function waitForLink(sock, timeoutMs) {
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
+      console.log('[pair] waitForLink timed out — link not completed within the wait');
       cleanup();
       resolve(false);
     }, timeoutMs);
     const onUpdate = ({ connection }) => {
       if (connection === 'open') {
+        console.log('[pair] waitForLink: connection opened — number linked');
         cleanup();
         resolve(true);
       }
@@ -89,11 +134,16 @@ function waitForLink(sock, timeoutMs) {
 // `onCode` is called with the code as soon as it is issued, so the user can
 // enter it right away. Returns true if the number was linked, false if the
 // 180s wait timed out.
+// Logging: every step is logged (no number, code, token or credential is
+// ever logged) so a failed pairing can be diagnosed from the Render logs.
 async function requestPairingCode(number, onCode) {
+  console.log('[pair] starting pairing flow');
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wa-pair-'));
   let sock = null;
+  let onConnUpdate = null;
   try {
     const { version } = await fetchLatestBaileysVersion();
+    console.log('[pair] fetched latest Baileys version:', version.join('.'));
     const { state, saveCreds } = await useMultiFileAuthState(tmpDir);
     sock = makeWASocket({
       version,
@@ -103,30 +153,59 @@ async function requestPairingCode(number, onCode) {
       browser: ['Ubuntu', 'Chrome', '20.0.04'],
       agent: process.env.HTTPS_PROXY ? new HttpsProxyAgent(process.env.HTTPS_PROXY) : undefined,
     });
+    console.log('[pair] Baileys socket created, temp auth dir ready');
+    // Log every connection state change for the life of this socket.
+    onConnUpdate = (u) => {
+      console.log('[pair] socket connection.update:', describeUpdate(u));
+    };
+    sock.ev.on('connection.update', onConnUpdate);
     sock.ev.on('creds.update', saveCreds);
 
-    // Give the socket a moment to connect, then request the code (retry a few times).
+    // Do not ask for a code until the socket has actually connected to
+    // WhatsApp ('connecting' or 'open'). A code requested before the socket
+    // is live is refused by WhatsApp ("Couldn't link device").
+    console.log('[pair] waiting up to 20s for the socket to connect to WhatsApp');
+    const ready = await waitForSocketReady(sock, 20000);
+    if (!ready) {
+      console.log('[pair] socket never reached connecting/open within 20s — aborting pairing');
+      throw new Error('socket did not connect to WhatsApp in time');
+    }
+    console.log('[pair] socket connected to WhatsApp — requesting pairing code');
+
+    // Request the code (retry a few times, 3s apart).
     let code = null;
     let lastErr = null;
     for (let attempt = 1; attempt <= 6; attempt++) {
       await sleep(3000);
+      console.log(`[pair] requesting pairing code, attempt ${attempt}/6`);
       try {
         code = await sock.requestPairingCode(number);
-        if (code) break;
+        if (code) {
+          console.log(`[pair] pairing code issued on attempt ${attempt}`);
+          break;
+        }
+        console.log(`[pair] pairing code request returned empty on attempt ${attempt}`);
       } catch (e) {
         lastErr = e;
+        console.log(`[pair] pairing code request failed on attempt ${attempt}:`, e && e.message ? e.message : String(e));
       }
     }
     if (!code) {
+      console.log('[pair] all pairing code attempts failed');
       throw new Error(lastErr ? lastErr.message : 'could not get a pairing code');
     }
 
     // Send the code to the user immediately, then wait for them to enter it.
     if (onCode) await onCode(code);
+    console.log('[pair] code sent to user — waiting up to 180s for the link to complete');
 
     // Wait for the link to complete (connection opens) or 180s, whichever first.
-    return await waitForLink(sock, 180000);
+    const linked = await waitForLink(sock, 180000);
+    console.log('[pair] wait finished — linked:', linked);
+    return linked;
   } finally {
+    console.log('[pair] cleaning up — closing socket and deleting temp auth dir');
+    try { if (sock && onConnUpdate) sock.ev.off('connection.update', onConnUpdate); } catch (_) { /* ignore */ }
     try { if (sock) sock.end(); } catch (_) { /* ignore */ }
     try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (_) { /* ignore */ }
   }
@@ -140,21 +219,26 @@ bot.on('message', async (msg) => {
 
   const number = normalizeNumber(text);
   if (!number) {
+    console.log('[pair] Telegram message received with an invalid number — asking for a valid number');
     await bot.sendMessage(chatId, 'Please send a valid WhatsApp number — country code, no +, digits only (10–15 digits), e.g. 2348030559356.').catch(() => {});
     return;
   }
 
+  console.log('[pair] Telegram message received with a valid number — starting pairing flow');
   await bot.sendMessage(chatId, `Requesting a pairing code for ${number}…`).catch(() => {});
   try {
     const linked = await requestPairingCode(number, async (code) => {
       await bot.sendMessage(chatId, `Your WhatsApp pairing code is: ${code}\n\nOpen WhatsApp on ${number}, go to Linked Devices > Link a device > Link with phone number, and enter the code within a few minutes.`).catch(() => {});
     });
     if (linked) {
+      console.log('[pair] pairing flow finished — number linked');
       await bot.sendMessage(chatId, `✅ ${number} is now linked to GENTILL. You can use the bot on WhatsApp.`).catch(() => {});
     } else {
+      console.log('[pair] pairing flow finished — code expired (not entered in time)');
       await bot.sendMessage(chatId, `The pairing code for ${number} expired — it was not entered in time. Send the number again and I will give you a new code.`).catch(() => {});
     }
   } catch (e) {
+    console.log('[pair] pairing flow failed:', e && e.message ? e.message : String(e));
     await bot.sendMessage(chatId, 'Sorry, I could not get a pairing code for that number right now. Please check the number and try again in a minute.').catch(() => {});
   }
 });
